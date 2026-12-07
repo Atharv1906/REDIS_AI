@@ -1,5 +1,10 @@
 # Ember and the educational RESP2 cache
 
+The Java server in `src/main/java/cache` applies the configured timeout to each
+complete request and separately to each reply. A timed-out request receives an
+error when possible; a blocked reply is terminated by closing the connection.
+Closing the server stops admission before shutting down its client workers.
+
 ## 1. Scope and outcome
 
 ### Browser experience: Ember
