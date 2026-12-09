@@ -3,7 +3,7 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-permissions:
+permissions:f
   contents: read
 jobs:
   web:
