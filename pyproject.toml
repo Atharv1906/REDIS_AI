@@ -1,0 +1,17 @@
+[project]
+name = "redis"
+version = "0.1.0"
+description = "Educational binary-safe RESP2 cache server"
+readme = "README.md"
+authors = [
+    { name = "Atharv1906", email = "anujsingh1962003@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+cache-server = "cache_server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"

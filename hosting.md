@@ -17,6 +17,7 @@ Install locally:
 - eksctl — `eksctl version`
 - Helm 3 — `helm version`
 - Terraform ≥ 1.6 — `terraform version`
+- Session Manager plugin — `session-manager-plugin --version`
 - GitHub CLI (optional) — `gh --version`
 
 Create an AWS IAM user `deployer` with `AdministratorAccess` (tighten later), then:
@@ -38,21 +39,7 @@ $env:ECR_REPO     = "$env:AWS_ACCOUNT.dkr.ecr.$env:AWS_REGION.amazonaws.com/$env
 
 ## 1. Container Registry (ECR)
 
-```powershell
-aws ecr create-repository `
-  --repository-name $env:APP_NAME `
-  --image-scanning-configuration scanOnPush=true `
-  --encryption-configuration encryptionType=AES256
-```
-
-Enable lifecycle policy (keep last 10 images):
-```powershell
-aws ecr put-lifecycle-policy --repository-name $env:APP_NAME --lifecycle-policy-text '{
-  "rules":[{"rulePriority":1,"description":"keep 10","selection":{
-    "tagStatus":"any","countType":"imageCountMoreThan","countNumber":10
-  },"action":{"type":"expire"}}]
-}'
-```
+Terraform creates the encrypted ECR repository and a lifecycle policy that keeps the last 10 images.
 
 Test push locally:
 ```powershell
@@ -66,91 +53,20 @@ docker push ${env:ECR_REPO}:v0.0.1
 
 ## 2. Infrastructure with Terraform
 
-Create `infra/` with these files.
-
-### `infra/main.tf`
-```hcl
-terraform {
-  required_version = ">= 1.6"
-  required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 5.60" }
-  }
-  backend "s3" {
-    bucket = "cache-tfstate-REPLACEME"   # create this bucket first
-    key    = "eks/terraform.tfstate"
-    region = "us-east-1"
-  }
-}
-
-provider "aws" { region = var.region }
-
-variable "region"       { default = "us-east-1" }
-variable "cluster_name" { default = "cache-eks" }
-```
-
-### `infra/vpc.tf`
-```hcl
-module "vpc" {
-  source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 5.8"
-
-  name = "${var.cluster_name}-vpc"
-  cidr = "10.0.0.0/16"
-
-  azs             = ["${var.region}a", "${var.region}b"]
-  private_subnets = ["10.0.1.0/24", "10.0.2.0/24"]
-  public_subnets  = ["10.0.101.0/24", "10.0.102.0/24"]
-
-  enable_nat_gateway   = true
-  single_nat_gateway   = true   # save cost
-  enable_dns_hostnames = true
-
-  public_subnet_tags  = { "kubernetes.io/role/elb"          = 1 }
-  private_subnet_tags = { "kubernetes.io/role/internal-elb" = 1 }
-}
-```
-
-### `infra/eks.tf`
-```hcl
-module "eks" {
-  source  = "terraform-aws-modules/eks/aws"
-  version = "~> 20.20"
-
-  cluster_name    = var.cluster_name
-  cluster_version = "1.30"
-
-  cluster_endpoint_public_access = true
-
-  vpc_id     = module.vpc.vpc_id
-  subnet_ids = module.vpc.private_subnets
-
-  eks_managed_node_groups = {
-    default = {
-      instance_types = ["t3.small"]   # cheap; bump to t3.medium if needed
-      min_size       = 1
-      max_size       = 3
-      desired_size   = 2
-      capacity_type  = "SPOT"         # ~70% cheaper
-    }
-  }
-
-  enable_irsa = true
-}
-
-output "cluster_name"     { value = module.eks.cluster_name }
-output "cluster_endpoint" { value = module.eks.cluster_endpoint }
-```
+The checked-in `infra/` Terraform files create the VPC, EKS cluster, ECR repository, GitHub OIDC provider, and deploy role. The remote state bucket is encrypted, versioned, and private.
 
 Deploy:
 ```powershell
-# One-time: state bucket
-aws s3api create-bucket --bucket cache-tfstate-REPLACEME --region us-east-1
-aws s3api put-bucket-versioning --bucket cache-tfstate-REPLACEME --versioning-configuration Status=Enabled
-
 cd infra
 terraform init
 terraform plan -out tfplan
 terraform apply tfplan
+$env:AWS_REGION = "us-east-1"
+$env:CLUSTER_NAME = terraform output -raw cluster_name
+$env:AWS_ACCOUNT = (aws sts get-caller-identity --query Account --output text)
+$env:ECR_REPO = terraform output -raw ecr_repository_url
+$env:AWS_ROLE_ARN = terraform output -raw github_actions_role_arn
+cd ..
 ```
 
 Connect kubectl:
@@ -244,58 +160,23 @@ kubectl apply -f k8s/namespace.yaml
 (Get-Content k8s/deployment.yaml) -replace 'IMAGE_PLACEHOLDER', "${env:ECR_REPO}:v0.0.1" | kubectl apply -f -
 kubectl apply -f k8s/service.yaml
 kubectl apply -f k8s/hpa.yaml
-kubectl get svc -n cache   # grab EXTERNAL-IP
+kubectl get svc -n cache   # internal NLB hostname; reachable only inside the VPC
 ```
+
+The service is intentionally private. To connect from your computer, use the
+SSM port-forwarding instructions in [section 9](#9-verify-the-deployment).
 
 ---
 
 ## 4. CI/CD — GitHub Actions with OIDC (no long-lived keys)
 
-### 4a. One-time: create an IAM OIDC provider + role for GitHub
+Terraform creates the GitHub OIDC provider and a dedicated deployment role,
+restricts trust to pushes from this repository's `main` branch, and grants the
+role cluster-admin access through an EKS access entry. Add the Terraform output
+`github_actions_role_arn` as the GitHub repository variable `AWS_ROLE_ARN`
+(Settings → Secrets and variables → Actions → Variables).
 
-```powershell
-# OIDC provider
-aws iam create-open-id-connect-provider `
-  --url https://token.actions.githubusercontent.com `
-  --client-id-list sts.amazonaws.com `
-  --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1
-```
-
-Create trust policy `trust.json` (replace `OWNER/REPO`):
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [{
-    "Effect": "Allow",
-    "Principal": { "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com" },
-    "Action": "sts:AssumeRoleWithWebIdentity",
-    "Condition": {
-      "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
-      "StringLike":   { "token.actions.githubusercontent.com:sub": "repo:OWNER/REPO:*" }
-    }
-  }]
-}
-```
-```powershell
-aws iam create-role --role-name GhaDeployer --assume-role-policy-document file://trust.json
-aws iam attach-role-policy --role-name GhaDeployer --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPowerUser
-aws iam attach-role-policy --role-name GhaDeployer --policy-arn arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
-# Plus an inline policy allowing eks:DescribeCluster on your cluster
-```
-
-Grant that role access to the cluster:
-```powershell
-eksctl create iamidentitymapping `
-  --cluster $env:CLUSTER_NAME --region $env:AWS_REGION `
-  --arn arn:aws:iam::$env:AWS_ACCOUNT:role/GhaDeployer `
-  --group system:masters --username gha-deployer
-```
-
-Add two GitHub repo secrets:
-- `AWS_ROLE_ARN` = `arn:aws:iam::<acct>:role/GhaDeployer`
-- `AWS_REGION`   = `us-east-1`
-
-### 4b. Workflow — `.github/workflows/ci-cd.yml`
+### 4b. Workflow — `.github/workflows/deploy.yml`
 
 ```yaml
 name: ci-cd
@@ -320,13 +201,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '21', cache: maven }
-      - run: mvn -B -q verify
-      - name: SpotBugs / static analysis
-        run: mvn -B -q com.github.spotbugs:spotbugs-maven-plugin:check || true
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13', cache: pip, cache-dependency-path: requirements-dev.txt }
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -v
       - uses: actions/upload-artifact@v4
-        with: { name: jar, path: target/*.jar }
+        with: { name: test-results, path: tests }
 
   docker-scan-push:
     needs: build-test
@@ -427,7 +307,7 @@ aws eks create-addon --cluster-name $env:CLUSTER_NAME --addon-name amazon-cloudw
 - **Network policies:** install Calico and deny-all by default, allow only ingress to port 6379 from the LB.
 - **Image signing:** add `cosign sign` step after push; verify with `policy-controller`.
 - **SBOM:** `syft packages . -o cyclonedx-json > sbom.json` as a workflow artifact.
-- **Dependabot:** enable in `.github/dependabot.yml` for Maven + GitHub Actions.
+- **Dependabot:** enable in `.github/dependabot.yml` for pip + GitHub Actions.
 - **Branch protection:** require `ci-cd / build-test` and `docker-scan-push` to pass before merge.
 
 ---
@@ -440,8 +320,9 @@ aws eks create-addon --cluster-name $env:CLUSTER_NAME --addon-name amazon-cloudw
 | 2× t3.small SPOT              | ~$9              |
 | NAT Gateway (single-AZ)       | ~$32             |
 | NLB                           | ~$16             |
+| SSM tunnel host (t3.micro)    | ~$8               |
 | ECR storage (< 1 GB)          | ~$0.10           |
-| **Total**                     | **~$130/mo**     |
+| **Total**                     | **~$140/mo**     |
 
 Tips:
 - `terraform destroy` whenever you're not demoing.
@@ -474,11 +355,17 @@ Cheapest for a demo; no autoscaling, no rolling updates.
 ## 9. Verify the Deployment
 
 ```powershell
-$LB = kubectl get svc cache -n cache -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+$env:SSM_INSTANCE_ID = terraform -chdir=infra output -raw ssm_tunnel_instance_id
+$env:CACHE_HOST = kubectl get svc cache -n cache -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+aws ssm start-session `
+  --target $env:SSM_INSTANCE_ID `
+  --document-name AWS-StartPortForwardingSessionToRemoteHost `
+  --parameters "{`"host`":[`"$env:CACHE_HOST`"],`"portNumber`":[`"6379`"],`"localPortNumber`":[`"6379`"]}"
+# Keep the SSM session open in this terminal.
 # install redis-cli locally
-redis-cli -h $LB -p 6379 PING     # expect: PONG
-redis-cli -h $LB -p 6379 SET k v
-redis-cli -h $LB -p 6379 GET k
+redis-cli -h 127.0.0.1 -p 6379 PING     # expect: PONG
+redis-cli -h 127.0.0.1 -p 6379 SET k v
+redis-cli -h 127.0.0.1 -p 6379 GET k
 ```
 
 ---

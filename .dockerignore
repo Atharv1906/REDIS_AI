@@ -1,5 +1,6 @@
 *
 !Dockerfile
-!resp.py
-!store.py
 !server.py
+!src/
+!src/cache_server/
+!src/cache_server/**
